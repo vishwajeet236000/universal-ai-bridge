@@ -1,11 +1,12 @@
 
+import "dotenv/config";
 import express from "express";
 import helmet from "helmet";
 import rateLimit from "express-rate-limit";
 import multer from "multer";
 import mammoth from "mammoth";
-import fs from "node:fs";
 import crypto from "node:crypto";
+import mongoose from "mongoose";
 
 const { GEMINI_API_KEY } = process.env;
 const PORT = process.env.PORT || 3000;
@@ -53,18 +54,20 @@ const upload = multer({
   },
 });
 
-// Persistence
-const DB = "data/cases.json";
+// MongoDB case model
+const caseSchema = new mongoose.Schema(
+  {
+    id: { type: String, required: true, unique: true, index: true },
+    created_at: { type: String, required: true },
+    input: { type: mongoose.Schema.Types.Mixed, default: {} },
+    ai: { type: mongoose.Schema.Types.Mixed, default: {} },
+    verification: { type: mongoose.Schema.Types.Mixed, default: {} },
+    action_status: { type: String, default: "Draft: nothing submitted" },
+  },
+  { versionKey: false }
+);
 
-fs.mkdirSync("data", { recursive: true });
-
-const load = () =>
-  fs.existsSync(DB)
-    ? JSON.parse(fs.readFileSync(DB, "utf8"))
-    : [];
-
-const save = (cases) =>
-  fs.writeFileSync(DB, JSON.stringify(cases, null, 2));
+const Case = mongoose.models.Case || mongoose.model("Case", caseSchema);
 
 // Gemini system instructions
 const SYSTEM = `You are the understanding engine of a civic/health/safety assistant.
@@ -351,9 +354,7 @@ app.post(
         action_status: "Draft: nothing submitted",
       };
 
-      const all = load();
-      all.unshift(item);
-      save(all);
+      await Case.create(item);
 
       return res.json(item);
     } catch (error) {
@@ -367,51 +368,65 @@ app.post(
 );
 
 // Cases endpoint
-app.get("/api/cases", (_req, res) => {
-  res.json(load());
+app.get("/api/cases", async (_req, res) => {
+  try {
+    const cases = await Case.find().sort({ created_at: -1 }).lean();
+    return res.json(cases);
+  } catch (error) {
+    console.error("Cases fetch error:", error);
+    return res.status(500).json({ error: "Could not load cases." });
+  }
 });
 
 // Statistics endpoint
-app.get("/api/stats", (_req, res) => {
-  const cases = load();
+app.get("/api/stats", async (_req, res) => {
+  try {
+    const cases = await Case.find().lean();
 
-  res.json({
-    total: cases.length,
-    active: cases.filter(
-      (item) => !item.action_status.startsWith("Confirmed")
-    ).length,
-    completed: cases.filter(
-      (item) => item.action_status.startsWith("Confirmed")
-    ).length,
-    high_priority: cases.filter(
-      (item) => ["High", "Critical"].includes(item.ai.severity)
-    ).length,
-    verified: cases.filter(
-      (item) => item.verification.status === "Verified"
-    ).length,
-  });
+    return res.json({
+      total: cases.length,
+      active: cases.filter(
+        (item) => !String(item.action_status || "").startsWith("Confirmed")
+      ).length,
+      completed: cases.filter(
+        (item) => String(item.action_status || "").startsWith("Confirmed")
+      ).length,
+      high_priority: cases.filter(
+        (item) => ["High", "Critical"].includes(item.ai?.severity)
+      ).length,
+      verified: cases.filter(
+        (item) => item.verification?.status === "Verified"
+      ).length,
+    });
+  } catch (error) {
+    console.error("Statistics error:", error);
+    return res.status(500).json({ error: "Could not load statistics." });
+  }
 });
 
 // Confirm action endpoint
-app.post("/api/cases/:id/confirm", (req, res) => {
-  const all = load();
+app.post("/api/cases/:id/confirm", async (req, res) => {
+  try {
+    const item = await Case.findOneAndUpdate(
+      { id: req.params.id },
+      {
+        $set: {
+          action_status:
+            "Confirmed by you. Not submitted: no authority integration is configured",
+        },
+      },
+      { new: true, runValidators: true }
+    ).lean();
 
-  const item = all.find(
-    (entry) => entry.id === req.params.id
-  );
+    if (!item) {
+      return res.status(404).json({ error: "Not found" });
+    }
 
-  if (!item) {
-    return res.status(404).json({
-      error: "Not found",
-    });
+    return res.json(item);
+  } catch (error) {
+    console.error("Confirm action error:", error);
+    return res.status(500).json({ error: "Could not update this case." });
   }
-
-  item.action_status =
-    "Confirmed by you. Not submitted: no authority integration is configured";
-
-  save(all);
-
-  return res.json(item);
 });
 
 // Error handler
@@ -425,9 +440,23 @@ app.use((error, _req, res, _next) => {
   });
 });
 
-// Start server
-app.listen(PORT, "0.0.0.0", () => {
-  console.log(`Server running on port ${PORT}`);
-  console.log(`Gemini model: ${GEMINI_MODEL}`);
-  console.log("Render deployment ready.");
+// Connect to MongoDB, then start the server
+async function startServer() {
+  if (!process.env.MONGO_URI) {
+    throw new Error("MONGO_URI is missing. Add it to your .env file.");
+  }
+
+  await mongoose.connect(process.env.MONGO_URI);
+  console.log("MongoDB connected successfully.");
+
+  app.listen(PORT, "0.0.0.0", () => {
+    console.log(`Server running on port ${PORT}`);
+    console.log(`Gemini model: ${GEMINI_MODEL}`);
+    console.log("Render deployment ready.");
+  });
+}
+
+startServer().catch((error) => {
+  console.error("Server startup failed:", error.message);
+  process.exit(1);
 });
